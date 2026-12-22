@@ -34,7 +34,7 @@ import urllib.parse
 
 RFB_VERSION = b'RFB 003.008\n'
 SECURITY_NONE = 1
-DEFAULT_RESOLUTION = (1280, 780)
+DEFAULT_RESOLUTION = (1280, 720)
 DESKTOP_NAME = 'MTDA'
 
 # messages of the client
@@ -155,7 +155,7 @@ def mouse_buttons(mask):
 
 
 def parse_resolution(resolution, default=DEFAULT_RESOLUTION):
-    """(width, height) of a resolution such as "1280x780"."""
+    """(width, height) of a resolution such as "1280x720"."""
     match = re.fullmatch(r'\s*(\d+)\s*[xX]\s*(\d+)\s*', str(resolution or ''))
     if match is None:
         return default

@@ -1350,7 +1350,7 @@ The ``ustreamer`` driver captures and streams video using ``ustreamer``:
     keyboard and mouse input to the target).
 
 * ``resolution``: string [optional]
-    Resolution of the video stream (defaults to ``1280x780``).
+    Resolution of the video stream (defaults to ``1280x720``).
 
 * ``executable``: string [optional]
     Path or name of the ``ustreamer`` binary (defaults to ``ustreamer``).

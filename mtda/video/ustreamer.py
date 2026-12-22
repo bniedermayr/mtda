@@ -33,7 +33,7 @@ class UStreamerVideoController(VideoController, driver='ustreamer'):
         self.ustreamer = None
         self.port = 8080
         self.desired_fps = 30
-        self.resolution = "1280x780"
+        self.resolution = "1280x720"
         self.www = None
 
     def configure(self, conf):
