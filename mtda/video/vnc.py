@@ -44,19 +44,35 @@ FRAMEBUFFER_UPDATE_REQUEST = 3
 KEY_EVENT = 4
 POINTER_EVENT = 5
 CLIENT_CUT_TEXT = 6
+ENABLE_CONTINUOUS_UPDATES = 150
+FENCE = 248
 
 # messages of the server
 FRAMEBUFFER_UPDATE = 0
+END_OF_CONTINUOUS_UPDATES = 150
 
 # encodings
 ENCODING_RAW = 0
 ENCODING_TIGHT = 7
 ENCODING_DESKTOP_SIZE = -223
+ENCODING_CURSOR = -239
+ENCODING_FENCE = -312
+ENCODING_CONTINUOUS_UPDATES = -313
 ENCODINGS_JPEG_QUALITY = range(-32, -22)
 TIGHT_JPEG = 0x90
 
-# shortest interval between two frames sent to a client
-FRAME_INTERVAL = 1 / 25
+# fence flags
+FENCE_BLOCK_BEFORE = 1 << 0
+FENCE_BLOCK_AFTER = 1 << 1
+FENCE_SYNC_NEXT = 1 << 2
+FENCE_REQUEST = 1 << 31
+FENCE_SUPPORTED = FENCE_BLOCK_BEFORE | FENCE_BLOCK_AFTER | FENCE_SYNC_NEXT
+
+# maximum pushed frames not yet acknowledged by a Fence reply
+MAX_FRAMES_IN_FLIGHT = 2
+
+# default frame rate (frames per second) when pacing updates
+DEFAULT_FPS = 30
 # longest time the first frame is waited for (to size the framebuffer)
 FIRST_FRAME_TIMEOUT = 2.0
 # interval between two connections to a MJPEG stream that failed
@@ -213,6 +229,13 @@ def _update(*rects):
         b''.join(rects)
 
 
+def _fence(flags, payload=b''):
+    """Fence message (server or client) with flags and payload."""
+    if len(payload) > 64:
+        raise ValueError(f'fence payload too large ({len(payload)} bytes)')
+    return struct.pack('!B3xIB', FENCE, flags, len(payload)) + payload
+
+
 def _raw_mode(pf):
     """PIL raw mode packing pixels in the pf format, None if there is
     none."""
@@ -266,6 +289,56 @@ def black_jpeg(size):
     buf = io.BytesIO()
     Image.new('RGB', size).save(buf, format='JPEG')
     return buf.getvalue()
+
+
+CURSOR_HOTSPOT = (0, 0)
+CURSOR_ART = (
+    'X           ',
+    'XX          ',
+    'X.X         ',
+    'X..X        ',
+    'X...X       ',
+    'X....X      ',
+    'X.....X     ',
+    'X......X    ',
+    'X.......X   ',
+    'X........X  ',
+    'X.........X ',
+    'X......XXXXX',
+    'X...X..X    ',
+    'X..X X..X   ',
+    'X.X  X..X   ',
+    'XX    X..X  ',
+    'X     X..X  ',
+    '       X..X ',
+    '        XX  ',
+)
+
+
+def _cursor_data():
+    from PIL import Image
+    width = len(CURSOR_ART[0])
+    height = len(CURSOR_ART)
+    image = Image.new('RGB', (width, height))
+    pixels = image.load()
+    stride = (width + 7) // 8
+    mask = bytearray(stride * height)
+    for y, row in enumerate(CURSOR_ART):
+        for x, ch in enumerate(row):
+            if ch == ' ':
+                continue
+            pixels[x, y] = (0, 0, 0) if ch == 'X' else (255, 255, 255)
+            mask[y * stride + (x >> 3)] |= 0x80 >> (x & 7)
+    return image, bytes(mask)
+
+
+def cursor_rect(pf):
+    """Cursor pseudo-encoding rectangle in the pf pixel format."""
+    image, mask = _cursor_data()
+    hx, hy = CURSOR_HOTSPOT
+    width, height = image.size
+    return (_rect(hx, hy, width, height, ENCODING_CURSOR) +
+            pack_pixels(image, pf) + mask)
 
 
 class MjpegStreamFrames:
@@ -428,7 +501,7 @@ class RfbBridgeSession:
 
     def __init__(self, sock, input, session, frames,
                  resolution=DEFAULT_RESOLUTION, name=DESKTOP_NAME,
-                 debug=None):
+                 fps=DEFAULT_FPS, continuous_updates=True, debug=None):
         self.sock = sock
         self.input = input
         self._debug = debug
@@ -436,10 +509,22 @@ class RfbBridgeSession:
         self.frames = frames
         self.width, self.height = resolution
         self.name = name
+        self.frame_interval = 1 / max(1, fps)
         self.pixel_format = PixelFormat()
         self.encodings = set()
+        self._send_lock = threading.Lock()
         self._requested = threading.Condition()
         self._request = None
+        self._cursor_pending = False
+        self._fence_announced = False
+        self._sync_fence = None
+        self._fences_acked = 0
+        self._continuous_updates = bool(continuous_updates)
+        self._continuous_announced = False
+        self._continuous = False
+        self._in_flight = 0
+        self._fence_seq = 0
+        self._pending_fences = set()
         self._stopped = threading.Event()
         self._input = queue.Queue()
         self._modifiers = {}
@@ -461,6 +546,10 @@ class RfbBridgeSession:
                 raise EOFError('connection closed by the client')
             data += chunk
         return bytes(data)
+
+    def _send(self, data):
+        with self._send_lock:
+            self.sock.sendall(data)
 
     def _handshake(self):
         self.sock.sendall(RFB_VERSION)
@@ -530,17 +619,37 @@ class RfbBridgeSession:
 
     def _read_messages(self):
         while not self._stopped.is_set():
+            pending = self._sync_fence
             kind = self._recv(1)[0]
             if kind == SET_PIXEL_FORMAT:
                 pf = PixelFormat.unpack(self._recv(19)[3:])
                 with self._requested:
                     self.pixel_format = pf
+                    if ENCODING_CURSOR in self.encodings:
+                        self._cursor_pending = True
             elif kind == SET_ENCODINGS:
                 _, count = struct.unpack('!BH', self._recv(3))
                 encodings = struct.unpack(f'!{count}i',
                                           self._recv(4 * count))
+                announce_fence = False
+                announce_continuous = False
                 with self._requested:
                     self.encodings = set(encodings)
+                    self._cursor_pending = ENCODING_CURSOR in self.encodings
+                    if (ENCODING_FENCE in self.encodings and
+                            not self._fence_announced):
+                        self._fence_announced = True
+                        announce_fence = True
+                    if (self._continuous_updates and
+                            not self._continuous_announced and
+                            ENCODING_CONTINUOUS_UPDATES in self.encodings and
+                            ENCODING_FENCE in self.encodings):
+                        self._continuous_announced = True
+                        announce_continuous = True
+                if announce_fence:
+                    self._send(_fence(FENCE_REQUEST, b'\x00'))
+                if announce_continuous:
+                    self._send(bytes([END_OF_CONTINUOUS_UPDATES]))
             elif kind == FRAMEBUFFER_UPDATE_REQUEST:
                 incremental = self._recv(9)[0]
                 with self._requested:
@@ -559,8 +668,53 @@ class RfbBridgeSession:
                 (length,) = struct.unpack('!3xi', self._recv(7))
                 # clipboard content of the client: not used
                 self._recv(abs(length))
+            elif kind == ENABLE_CONTINUOUS_UPDATES:
+                enable, x, y, w, h = struct.unpack('!BHHHH', self._recv(9))
+                if not self._continuous_announced:
+                    self.debug(3, "EnableContinuousUpdates ignored "
+                                  "(not announced)")
+                elif enable:
+                    if (x, y, w, h) != (0, 0, self.width, self.height):
+                        self.debug(4, f"continuous updates area "
+                                      f"{(x, y, w, h)} ignored "
+                                      f"(sending {(self.width, self.height)})")
+                    with self._requested:
+                        self._continuous = True
+                        self._requested.notify_all()
+                    self.debug(4, "continuous updates enabled")
+                else:
+                    with self._requested:
+                        self._continuous = False
+                        self._requested.notify_all()
+                    self._send(bytes([END_OF_CONTINUOUS_UPDATES]))
+                    self.debug(4, "continuous updates disabled")
+            elif kind == FENCE:
+                flags, length = struct.unpack('!3xIB', self._recv(8))
+                payload = self._recv(length)
+                if length > 64:
+                    self.debug(2, f"fence payload too large ({length} bytes)")
+                elif flags & FENCE_REQUEST:
+                    reply = _fence(flags & FENCE_SUPPORTED, payload)
+                    if flags & FENCE_SYNC_NEXT:
+                        self._sync_fence = reply
+                    else:
+                        self._send(reply)
+                else:
+                    self._fence_acked(payload)
             else:
                 raise ValueError(f'unsupported RFB message {kind}')
+            if pending is not None:
+                if self._sync_fence is pending:
+                    self._sync_fence = None
+                self._send(pending)
+
+    def _fence_acked(self, payload):
+        self._fences_acked += 1
+        with self._requested:
+            if payload in self._pending_fences:
+                self._pending_fences.remove(payload)
+                self._in_flight = max(0, self._in_flight - 1)
+                self._requested.notify_all()
 
     def _key_event(self, down, keysym):
         modifier = MODIFIER_KEYS.get(keysym)
@@ -630,31 +784,60 @@ class RfbBridgeSession:
     # -- frames ------------------------------------------------------------
 
     def _send_frames(self):
-        """Answer the update requests of the client: a full request is
-        answered at once (with the last frame or a black one if there is
-        no video), an incremental one when there is a new frame."""
+        """Serve the frames of the video: in request/response mode on
+        requests of the client, in continuous mode as new frames arrive
+        (paced by fences and frame_interval)."""
         try:
             while not self._stopped.is_set():
                 with self._requested:
-                    while self._request is None:
+                    while True:
                         if self._stopped.is_set():
                             return
+                        if self._continuous:
+                            if self._in_flight < MAX_FRAMES_IN_FLIGHT:
+                                break
+                        elif self._request is not None:
+                            break
                         self._requested.wait(0.5)
                     full = self._request == 'full'
-                wait = self._sent + FRAME_INTERVAL - time.monotonic()
+                    wait = self._sent + self.frame_interval - time.monotonic()
                 if wait > 0 and self._stopped.wait(wait):
                     return
+                started = time.monotonic()
                 frame = self.frames.get(None if full else self._last,
                                         timeout=0.5)
                 if frame is None:
                     if not full:
+                        remaining = self.frame_interval - (
+                            time.monotonic() - started)
+                        if remaining > 0:
+                            with self._requested:
+                                if (not self._stopped.is_set() and
+                                        self._request != 'full'):
+                                    self._requested.wait(remaining)
                         continue
                     frame = self._last
+                fence = None
                 with self._requested:
+                    if not self._continuous and self._request is None:
+                        continue
+                    if (self._continuous and
+                            self._in_flight >= MAX_FRAMES_IN_FLIGHT):
+                        continue
                     self._request = None
                     pf = self.pixel_format
                     encodings = self.encodings
-                self._send_frame(frame, pf, encodings)
+                    cursor = self._cursor_pending
+                    self._cursor_pending = False
+                    if self._continuous:
+                        self._fence_seq = (self._fence_seq + 1) & 0xffffffff
+                        fence = struct.pack('!I', self._fence_seq)
+                        self._pending_fences.add(fence)
+                        self._in_flight += 1
+                self._send_frame(frame, pf, encodings, cursor)
+                if fence is not None:
+                    self._send(_fence(FENCE_REQUEST | FENCE_BLOCK_BEFORE,
+                                      fence))
                 self._last = frame
                 self._sent = time.monotonic()
         except (OSError, ValueError) as e:
@@ -667,7 +850,7 @@ class RfbBridgeSession:
             self._black = (size, black_jpeg(size))
         return self._black[1]
 
-    def _send_frame(self, frame, pf, encodings):
+    def _send_frame(self, frame, pf, encodings, cursor=False):
         size = jpeg_size(frame)
         if size is None:
             frame = self._black_frame()
@@ -675,8 +858,8 @@ class RfbBridgeSession:
         if size != (self.width, self.height):
             if ENCODING_DESKTOP_SIZE in encodings:
                 self.width, self.height = size
-                self.sock.sendall(_update(_rect(0, 0, size[0], size[1],
-                                                ENCODING_DESKTOP_SIZE)))
+                self._send(_update(_rect(0, 0, size[0], size[1],
+                                         ENCODING_DESKTOP_SIZE)))
         scaled = size != (self.width, self.height)
         width, height = self.width, self.height
 
@@ -692,7 +875,13 @@ class RfbBridgeSession:
         else:
             rect = (_rect(0, 0, width, height, ENCODING_RAW) +
                     pack_pixels(self._scale(frame), pf))
-        self.sock.sendall(_update(rect))
+        rects = [rect]
+        if cursor:
+            try:
+                rects.append(cursor_rect(pf))
+            except ValueError as e:
+                self.debug(3, f"cursor not sent: {e}")
+        self._send(_update(*rects))
 
     def _scale(self, frame, fmt=None):
         """frame decoded (or encoded as fmt) at the size of the
@@ -709,11 +898,13 @@ class RfbBridgeSession:
 
 
 def open_rfb_socket(input, session, frames, resolution=DEFAULT_RESOLUTION,
-                    debug=None):
+                    fps=DEFAULT_FPS, continuous_updates=True, debug=None):
     """Serve a RfbBridgeSession on one end of a socket pair (from a thread
     of its own), returns the other end."""
     agent_end, client_end = socket.socketpair()
     bridge = RfbBridgeSession(agent_end, input, session, frames, resolution,
+                              fps=fps,
+                              continuous_updates=continuous_updates,
                               debug=debug)
     threading.Thread(target=bridge.run, daemon=True,
                      name='rfb-bridge').start()

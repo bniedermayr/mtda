@@ -1347,7 +1347,9 @@ The ``ustreamer`` driver captures and streams video using ``ustreamer``:
     HTTP port to serve the stream on (defaults to ``8080``), only on the
     loopback interface. The video is shown with ``mtda-cli video view`` (or the
     web UI): the agent serves the MJPEG stream to VNC clients (sending their
-    keyboard and mouse input to the target).
+    keyboard and mouse input to the target). Viewers supporting the RFB Cursor
+    pseudo-encoding also show a local pointer cursor while the captured cursor
+    catches up.
 
 * ``resolution``: string [optional]
     Resolution of the video stream (defaults to ``1280x720``).
@@ -1357,4 +1359,9 @@ The ``ustreamer`` driver captures and streams video using ``ustreamer``:
 
 * ``www``: string [optional]
     Path to static web assets to serve.
+
+* ``continuous_updates``: boolean [optional]
+    Push frames to VNC viewers supporting it (RFB ContinuousUpdates) instead
+    of waiting for each of their requests, lowering the latency over slow
+    links (defaults to ``yes``). Set to ``no`` if a viewer misbehaves.
 

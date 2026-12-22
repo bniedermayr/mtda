@@ -110,6 +110,16 @@ class RfbClient:
     def cut_text(self, text):
         self.sock.sendall(struct.pack('!B3xI', 6, len(text)) + text)
 
+    def fence(self, flags, payload=b''):
+        self.sock.sendall(struct.pack('!B3xIB', vnc.FENCE, flags,
+                                      len(payload)) + payload)
+
+    def enable_continuous_updates(self, enable=True, x=0, y=0, width=64,
+                                  height=48):
+        self.sock.sendall(struct.pack(
+            '!BBHHHH', vnc.ENABLE_CONTINUOUS_UPDATES, int(bool(enable)),
+            x, y, width, height))
+
     def compact_length(self):
         length = 0
         for shift in (0, 7, 14):
@@ -119,8 +129,7 @@ class RfbClient:
                 break
         return length
 
-    def update(self, bytes_per_pixel=4):
-        assert self.recv(1) == b'\0'
+    def _update_payload(self, bytes_per_pixel=4):
         _, count = struct.unpack('!BH', self.recv(3))
         rects = []
         for _ in range(count):
@@ -130,10 +139,30 @@ class RfbClient:
                 data = self.recv(self.compact_length())
             elif encoding == vnc.ENCODING_RAW:
                 data = self.recv(w * h * bytes_per_pixel)
+            elif encoding == vnc.ENCODING_CURSOR:
+                pixels = self.recv(w * h * bytes_per_pixel)
+                mask = self.recv(((w + 7) // 8) * h)
+                data = (pixels, mask)
             else:
                 data = None
             rects.append((x, y, w, h, encoding, data))
         return rects
+
+    def message(self, bytes_per_pixel=4):
+        kind = self.recv(1)[0]
+        if kind == vnc.FRAMEBUFFER_UPDATE:
+            return kind, self._update_payload(bytes_per_pixel)
+        if kind == vnc.END_OF_CONTINUOUS_UPDATES:
+            return kind, None
+        if kind == vnc.FENCE:
+            flags, length = struct.unpack('!3xIB', self.recv(8))
+            return kind, (flags, self.recv(length))
+        raise ValueError(f'unexpected server message {kind}')
+
+    def update(self, bytes_per_pixel=4):
+        kind, payload = self.message(bytes_per_pixel)
+        assert kind == vnc.FRAMEBUFFER_UPDATE
+        return payload
 
 
 class FakeInput:
@@ -306,6 +335,305 @@ def test_frames_scaled(rfb):
     [(_, _, w, h, _, data)] = client.update()
     assert (w, h) == (64, 48)
     assert vnc.jpeg_size(data) == (64, 48)
+
+
+def test_open_rfb_socket_fps():
+    frames = Frames(jpeg())
+    sock = vnc.open_rfb_socket(FakeInput(), OWNER, frames, fps=60)
+    client = RfbClient(sock)
+    try:
+        assert client.handshake()[:2] == (64, 48)
+        client.set_encodings(vnc.ENCODING_TIGHT, -26)
+        client.request()
+        assert client.update() == [(0, 0, 64, 48, vnc.ENCODING_TIGHT,
+                                    frames.frame)]
+    finally:
+        sock.close()
+
+
+def test_cursor(rfb):
+    client, frames, agent = rfb
+    client.handshake()
+    client.set_encodings(vnc.ENCODING_TIGHT, -26, vnc.ENCODING_CURSOR)
+    client.request()
+    rects = client.update()
+    assert len(rects) == 2
+    assert rects[0] == (0, 0, 64, 48, vnc.ENCODING_TIGHT, frames.frame)
+    hx, hy, w, h, encoding, (pixels, mask) = rects[1]
+    assert (hx, hy) == vnc.CURSOR_HOTSPOT
+    assert (w, h) == (len(vnc.CURSOR_ART[0]), len(vnc.CURSOR_ART))
+    assert encoding == vnc.ENCODING_CURSOR
+    assert len(pixels) == w * h * 4
+    assert len(mask) == ((w + 7) // 8) * h
+    # top-left pixel is visible and black
+    assert mask[0] & 0x80
+    assert pixels[:4] == b'\x00\x00\x00\x00'
+    # the next incremental update contains no cursor rect
+    frames.frame = jpeg(color=(0, 255, 0))
+    client.request(incremental=True)
+    assert client.update() == [(0, 0, 64, 48, vnc.ENCODING_TIGHT,
+                                frames.frame)]
+    # removing -239 clears a pending cursor
+    client.set_encodings(vnc.ENCODING_TIGHT, -26, vnc.ENCODING_CURSOR)
+    client.set_encodings(vnc.ENCODING_TIGHT, -26)
+    frames.frame = jpeg(color=(0, 0, 255))
+    client.request(incremental=True)
+    assert client.update() == [(0, 0, 64, 48, vnc.ENCODING_TIGHT,
+                                frames.frame)]
+
+
+def test_cursor_pixel_format(rfb):
+    client, frames, agent = rfb
+    client.handshake()
+    client.set_encodings(vnc.ENCODING_TIGHT, -26, vnc.ENCODING_CURSOR)
+    client.request()
+    assert len(client.update()) == 2
+    client.set_pixel_format(vnc.PixelFormat(16, 16, 1, 1, 31, 63, 31, 11,
+                                            5, 0))
+    frames.frame = jpeg(color=(0, 255, 0))
+    client.request(incremental=True)
+    rects = client.update(bytes_per_pixel=2)
+    assert len(rects) == 2
+    assert rects[0][4] == vnc.ENCODING_RAW
+    hx, hy, w, h, encoding, (pixels, mask) = rects[1]
+    assert (hx, hy, encoding) == (*vnc.CURSOR_HOTSPOT, vnc.ENCODING_CURSOR)
+    assert len(pixels) == w * h * 2
+    assert len(mask) == ((w + 7) // 8) * h
+    assert mask[0] & 0x80
+    assert pixels[:2] == b'\x00\x00'
+
+
+def test_cursor_without_encoding(rfb):
+    client, frames, agent = rfb
+    client.handshake()
+    client.set_encodings(vnc.ENCODING_TIGHT, -26)
+    client.request()
+    assert client.update() == [(0, 0, 64, 48, vnc.ENCODING_TIGHT,
+                                frames.frame)]
+    client.set_pixel_format(vnc.PixelFormat(16, 16, 1, 1, 31, 63, 31, 11,
+                                            5, 0))
+    frames.frame = jpeg(color=(0, 255, 0))
+    client.request(incremental=True)
+    rects = client.update(bytes_per_pixel=2)
+    assert len(rects) == 1
+    assert rects[0][4] == vnc.ENCODING_RAW
+
+
+def test_cursor_colour_map_skipped(rfb, monkeypatch):
+    with pytest.raises(ValueError):
+        vnc.cursor_rect(vnc.PixelFormat(8, 8, 0, 0))
+
+    def fail(pf):
+        raise ValueError('colour map pixel formats are not supported')
+
+    monkeypatch.setattr(vnc, 'cursor_rect', fail)
+    client, frames, agent = rfb
+    client.handshake()
+    client.set_encodings(vnc.ENCODING_TIGHT, -26, vnc.ENCODING_CURSOR)
+    client.request()
+    assert client.update() == [(0, 0, 64, 48, vnc.ENCODING_TIGHT,
+                                frames.frame)]
+
+
+def test_fence_request(rfb):
+    client, frames, agent = rfb
+    client.handshake()
+    unsupported = 1 << 10
+    flags = (vnc.FENCE_REQUEST | vnc.FENCE_BLOCK_BEFORE |
+             vnc.FENCE_BLOCK_AFTER | unsupported)
+    client.fence(flags, b'ping')
+    assert client.message() == (
+        vnc.FENCE,
+        (vnc.FENCE_BLOCK_BEFORE | vnc.FENCE_BLOCK_AFTER, b'ping'))
+    # empty payload and no extra flags
+    client.fence(vnc.FENCE_REQUEST, b'')
+    assert client.message() == (vnc.FENCE, (0, b''))
+
+
+def test_fence_sync_next(rfb):
+    client, frames, agent = rfb
+    client.handshake()
+    flags = vnc.FENCE_REQUEST | vnc.FENCE_SYNC_NEXT | vnc.FENCE_BLOCK_AFTER
+    client.fence(flags | (1 << 9), b'sync')
+    client.sock.settimeout(0.1)
+    try:
+        with pytest.raises(socket.timeout):
+            client.message()
+    finally:
+        client.sock.settimeout(10)
+    # reply arrives after the next client message is processed
+    client.set_encodings(vnc.ENCODING_TIGHT, -26)
+    assert client.message() == (
+        vnc.FENCE, (vnc.FENCE_SYNC_NEXT | vnc.FENCE_BLOCK_AFTER, b'sync'))
+
+
+def test_fence_announcement(rfb):
+    client, frames, agent = rfb
+    client.handshake()
+    client.set_encodings(vnc.ENCODING_TIGHT, -26, vnc.ENCODING_FENCE)
+    kind, (flags, payload) = client.message()
+    assert kind == vnc.FENCE
+    assert flags == vnc.FENCE_REQUEST
+    assert payload == b'\x00'
+    # client replies and sends SetEncodings again: no second announcement
+    client.fence(0, payload)
+    client.set_encodings(vnc.ENCODING_TIGHT, -26, vnc.ENCODING_FENCE)
+    client.request()
+    kind, rects = client.message()
+    assert kind == vnc.FRAMEBUFFER_UPDATE
+    assert rects == [(0, 0, 64, 48, vnc.ENCODING_TIGHT, frames.frame)]
+
+
+def _enable_continuous(client):
+    """Negotiate Fence + ContinuousUpdates and enable continuous mode."""
+    client.set_encodings(vnc.ENCODING_TIGHT, -26, vnc.ENCODING_FENCE,
+                         vnc.ENCODING_CONTINUOUS_UPDATES)
+    kind, (flags, payload) = client.message()
+    assert (kind, flags) == (vnc.FENCE, vnc.FENCE_REQUEST)
+    client.fence(0, payload)
+    assert client.message() == (vnc.END_OF_CONTINUOUS_UPDATES, None)
+    client.enable_continuous_updates(True)
+
+
+def test_continuous_updates_announcement(rfb):
+    client, frames, agent = rfb
+    client.handshake()
+    # -313 without -312: not announced
+    client.set_encodings(vnc.ENCODING_TIGHT, -26,
+                         vnc.ENCODING_CONTINUOUS_UPDATES)
+    client.request()
+    assert client.message()[0] == vnc.FRAMEBUFFER_UPDATE
+    # adding -312 announces both Fence and ContinuousUpdates once
+    client.set_encodings(vnc.ENCODING_TIGHT, -26, vnc.ENCODING_FENCE,
+                         vnc.ENCODING_CONTINUOUS_UPDATES)
+    kind, (flags, payload) = client.message()
+    assert (kind, flags) == (vnc.FENCE, vnc.FENCE_REQUEST)
+    client.fence(0, payload)
+    assert client.message() == (vnc.END_OF_CONTINUOUS_UPDATES, None)
+    # a second SetEncodings does not re-announce
+    client.set_encodings(vnc.ENCODING_TIGHT, -26, vnc.ENCODING_FENCE,
+                         vnc.ENCODING_CONTINUOUS_UPDATES)
+    frames.frame = jpeg(color=(0, 255, 0))
+    client.request(incremental=True)
+    assert client.message()[0] == vnc.FRAMEBUFFER_UPDATE
+
+
+def test_continuous_updates_disabled_option():
+    frames = Frames(jpeg())
+    sock = vnc.open_rfb_socket(FakeInput(), OWNER, frames,
+                               continuous_updates=False)
+    client = RfbClient(sock)
+    try:
+        client.handshake()
+        client.set_encodings(vnc.ENCODING_TIGHT, -26, vnc.ENCODING_FENCE,
+                             vnc.ENCODING_CONTINUOUS_UPDATES)
+        # Fence is still announced, EndOfContinuousUpdates is not
+        kind, (flags, payload) = client.message()
+        assert (kind, flags) == (vnc.FENCE, vnc.FENCE_REQUEST)
+        client.fence(0, payload)
+        # EnableContinuousUpdates is ignored when not announced
+        client.enable_continuous_updates(True)
+        client.request()
+        assert client.message()[0] == vnc.FRAMEBUFFER_UPDATE
+    finally:
+        sock.close()
+
+
+def test_continuous_updates_push_and_disable(rfb):
+    client, frames, agent = rfb
+    client.handshake()
+    _enable_continuous(client)
+    # initial frame arrives without a FramebufferUpdateRequest
+    assert client.update() == [(0, 0, 64, 48, vnc.ENCODING_TIGHT,
+                                frames.frame)]
+    kind, (flags, seq1) = client.message()
+    assert kind == vnc.FENCE
+    assert flags == vnc.FENCE_REQUEST | vnc.FENCE_BLOCK_BEFORE
+    assert len(seq1) == 4
+    client.fence(vnc.FENCE_BLOCK_BEFORE, seq1)
+    # changing the source frame pushes a new update
+    frames.frame = jpeg(color=(0, 255, 0))
+    assert client.update() == [(0, 0, 64, 48, vnc.ENCODING_TIGHT,
+                                frames.frame)]
+    kind, (_, seq2) = client.message()
+    assert kind == vnc.FENCE
+    assert seq2 != seq1
+    client.fence(vnc.FENCE_BLOCK_BEFORE, seq2)
+    # non-incremental request forces a full update of the current frame
+    client.request(incremental=False)
+    assert client.update() == [(0, 0, 64, 48, vnc.ENCODING_TIGHT,
+                                frames.frame)]
+    kind, (_, seq3) = client.message()
+    assert kind == vnc.FENCE
+    client.fence(vnc.FENCE_BLOCK_BEFORE, seq3)
+    # disabling sends EndOfContinuousUpdates and stops pushing
+    client.enable_continuous_updates(False)
+    assert client.message() == (vnc.END_OF_CONTINUOUS_UPDATES, None)
+    frames.frame = jpeg(color=(0, 0, 255))
+    client.sock.settimeout(0.2)
+    try:
+        with pytest.raises(socket.timeout):
+            client.message()
+    finally:
+        client.sock.settimeout(10)
+    # regular request/response mode still works
+    client.request(incremental=True)
+    assert client.update() == [(0, 0, 64, 48, vnc.ENCODING_TIGHT,
+                                frames.frame)]
+
+
+def test_continuous_updates_pacing(rfb):
+    client, frames, agent = rfb
+    client.handshake()
+    _enable_continuous(client)
+    fences = []
+    # receive MAX_FRAMES_IN_FLIGHT frames without answering their fences
+    for color in ((255, 0, 0), (0, 255, 0)):
+        if len(fences) > 0:
+            frames.frame = jpeg(color=color)
+        assert client.update() == [(0, 0, 64, 48, vnc.ENCODING_TIGHT,
+                                    frames.frame)]
+        kind, (flags, payload) = client.message()
+        assert (kind, flags) == (
+            vnc.FENCE, vnc.FENCE_REQUEST | vnc.FENCE_BLOCK_BEFORE)
+        fences.append(payload)
+    assert len(fences) == vnc.MAX_FRAMES_IN_FLIGHT
+    # further frame changes do not send more updates while in-flight is full
+    frames.frame = jpeg(color=(0, 0, 255))
+    frames.frame = jpeg(color=(255, 255, 0))
+    client.sock.settimeout(0.2)
+    try:
+        with pytest.raises(socket.timeout):
+            client.message()
+    finally:
+        client.sock.settimeout(10)
+    # answering one fence allows the newest frame through
+    client.fence(vnc.FENCE_BLOCK_BEFORE, fences[0])
+    assert client.update() == [(0, 0, 64, 48, vnc.ENCODING_TIGHT,
+                                frames.frame)]
+    kind, _ = client.message()
+    assert kind == vnc.FENCE
+
+
+def test_ustreamer_continuous_updates_config(monkeypatch):
+    from mtda.video.ustreamer import UStreamerVideoController
+    from conftest import FakeDriverContext
+
+    driver = UStreamerVideoController(FakeDriverContext())
+    assert driver.continuous_updates is True
+    driver.configure({'continuous_updates': 'no'})
+    assert driver.continuous_updates is False
+    driver.configure({'continuous_updates': 'yes'})
+    assert driver.continuous_updates is True
+
+    calls = []
+    monkeypatch.setattr(driver, 'frames', lambda: Frames(jpeg()))
+    monkeypatch.setattr(
+        'mtda.video.ustreamer.open_rfb_socket',
+        lambda *args, **kwargs: calls.append((args, kwargs)) or 'sock')
+    driver.configure({'continuous_updates': 'no'})
+    assert driver.connect(session=OWNER, input=None) == 'sock'
+    assert calls[-1][1]['continuous_updates'] is False
 
 
 def next_input(agent):

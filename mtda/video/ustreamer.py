@@ -17,6 +17,7 @@ import subprocess
 
 # Local imports
 from mtda import commands
+from mtda.utils import strtobool
 from mtda.video.controller import VideoController
 from mtda.video.vnc import MjpegStreamFrames, open_rfb_socket, \
     parse_resolution
@@ -35,6 +36,7 @@ class UStreamerVideoController(VideoController, driver='ustreamer'):
         self.desired_fps = 30
         self.resolution = "1280x720"
         self.www = None
+        self.continuous_updates = True
 
     def configure(self, conf):
         self.ctx.debug(3, "video.ustreamer.configure()")
@@ -51,6 +53,8 @@ class UStreamerVideoController(VideoController, driver='ustreamer'):
             self.resolution = conf['resolution']
         if 'www' in conf:
             self.www = conf['www']
+        if 'continuous_updates' in conf:
+            self.continuous_updates = strtobool(conf['continuous_updates'])
 
     def devices(self):
         return [self.dev]
@@ -138,6 +142,8 @@ class UStreamerVideoController(VideoController, driver='ustreamer'):
 
         return open_rfb_socket(input, session, self.frames(),
                                parse_resolution(self.resolution),
+                               fps=self.desired_fps,
+                               continuous_updates=self.continuous_updates,
                                debug=self.ctx.debug)
 
     def url(self, host="", opts=None):
