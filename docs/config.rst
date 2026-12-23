@@ -1371,7 +1371,7 @@ The ``ustreamer`` driver captures and streams video using ``ustreamer``:
     Path to static web assets to serve.
 
 * ``continuous_updates``: boolean [optional]
-    Push frames to VNC viewers supporting it (RFB ContinuousUpdates) instead
-    of waiting for each of their requests, lowering the latency over slow
-    links (defaults to ``yes``). Set to ``no`` if a viewer misbehaves.
+    Push frames to VNC viewers supporting it (RFB ``ContinuousUpdates``)
+    instead of waiting for each of their requests, lowering the latency over
+    slow links (defaults to ``yes``). Set to ``no`` if a viewer misbehaves.
 
