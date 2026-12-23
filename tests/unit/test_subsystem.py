@@ -20,7 +20,7 @@ from conftest import FakeDriverContext, console_drivers
 from mtda.power.controller import PowerController
 from mtda.subsystem import (Subsystem, SubsystemManager,
                             default_instance, instance_section,
-                            instance_sections, lookup)
+                            instance_sections, lookup, normalize_sections)
 
 ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), '..', '..'))
 
@@ -240,6 +240,124 @@ def test_default_instance():
     # only the instance configured in [<kind>] is the default one
     assert default_instance('storage', ['data', 'other']) is None
     assert default_instance('console', ['debug']) is None
+
+
+DEPRECATED_CONFIG = """
+[main]
+debug=2
+
+[console]
+variant=serial
+port=/dev/ttyAMA2
+
+[power]
+variant=gpio
+gpio=gpiochip0@26
+enable=high
+
+[storage]
+variant=usbf
+file=/var/storage.img
+
+[timeouts]
+power=0
+"""
+
+
+def _normalized(text):
+    parser = _parser(text)
+    warnings = []
+    normalize_sections(parser, warnings.append)
+    return parser, warnings
+
+
+def test_deprecated_config_normalized():
+    parser, warnings = _normalized(DEPRECATED_CONFIG)
+    assert parser.sections() == ['main', 'console.default', 'power.default',
+                                 'storage.default', 'timeouts']
+    assert dict(parser['console.default']) == {
+        'driver': 'serial', 'port': '/dev/ttyAMA2'}
+    assert list(parser['power.default'].items()) == [
+        ('driver', 'gpio'), ('gpio', 'gpiochip0@26'), ('enable', 'high')]
+    assert dict(parser['storage.default']) == {
+        'driver': 'usbf', 'device': '/var/storage.img'}
+    assert dict(parser['timeouts']) == {'power': '0'}
+    assert warnings == [
+        '[console] is deprecated, use [console.<name>] '
+        '(read as [console.default])',
+        '[console] variant is deprecated, use driver '
+        '(read as [console.default] driver)',
+        '[power] is deprecated, use [power.<name>] (read as [power.default])',
+        '[power] variant is deprecated, use driver '
+        '(read as [power.default] driver)',
+        '[storage] is deprecated, use [storage.<name>] '
+        '(read as [storage.default])',
+        '[storage] variant is deprecated, use driver '
+        '(read as [storage.default] driver)',
+        '[storage] file is deprecated, use device '
+        '(read as [storage.default] device)',
+    ]
+
+
+def test_deprecated_storage_file_read_as_device(usbf_commands, tmp_path):
+    image = tmp_path / 'storage.img'
+    image.write_bytes(b'\0' * 512)
+    parser, _ = _normalized(f'[storage]\nvariant = usbf\nfile = {image}\n')
+    manager = SubsystemManager(FakeDriverContext())
+    manager.load(parser)
+    storage = manager.get('storage')
+    assert storage.user_file == str(image)
+    assert storage.file == '/dev/loop7'
+
+
+def test_monitor_section_deprecated():
+    parser, warnings = _normalized('[monitor]\nvariant = serial\n')
+    assert parser.sections() == ['console.monitor']
+    assert dict(parser['console.monitor']) == {'driver': 'serial'}
+    assert warnings == [
+        '[monitor] is deprecated, use [console.<name>] '
+        '(read as [console.monitor])',
+        '[monitor] variant is deprecated, use driver '
+        '(read as [console.monitor] driver)',
+    ]
+
+
+def test_deprecated_options_of_named_instances():
+    parser, warnings = _normalized('[storage.data]\nvariant = fake\n'
+                                   'file = /img\n[video]\nvariant = fake\n')
+    assert dict(parser['storage.data']) == {'driver': 'fake',
+                                            'device': '/img'}
+    assert dict(parser['video']) == {'driver': 'fake'}
+    assert len(warnings) == 3
+
+
+def test_deprecated_options_only_in_their_subsystems():
+    parser, warnings = _normalized('[console.a]\ndriver = fake\nfile = x\n'
+                                   '[environment]\nvariant = qemu\n')
+    assert dict(parser['console.a']) == {'driver': 'fake', 'file': 'x'}
+    assert dict(parser['environment']) == {'variant': 'qemu'}
+    assert warnings == []
+
+
+@pytest.mark.parametrize('text, match', [
+    ('[power]\ndriver = a\n[power.default]\ndriver = b\n',
+     r'\[power\] and \[power.default\] are both configured'),
+    ('[monitor]\ndriver = a\n[console.monitor]\ndriver = b\n',
+     r'\[monitor\] and \[console.monitor\] are both configured'),
+    ('[power.psu]\nvariant = a\ndriver = b\n',
+     r'\[power.psu\]: variant and driver are both configured'),
+    ('[storage]\ndriver = a\nfile = x\ndevice = y\n',
+     r'\[storage.default\]: file and device are both configured'),
+])
+def test_deprecated_and_new_name_rejected(text, match):
+    with pytest.raises(RuntimeError, match=match):
+        _normalized(text)
+
+
+def test_config_without_deprecated_names_unchanged():
+    parser, warnings = _normalized('[power.psu]\ndriver = fake\n')
+    assert parser.sections() == ['power.psu']
+    assert warnings == []
 
 
 def test_manager_loads_storages(fake_storages):

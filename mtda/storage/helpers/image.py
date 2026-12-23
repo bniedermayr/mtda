@@ -52,9 +52,6 @@ def setup_storage_device(conf, default_device=None,
     created as a sparse raw image of the configured 'size' (defaults to
     1GiB), existing files are preserved and the returned size reflects
     their actual size."""
-    if 'file' in conf:
-        raise ValueError("the 'file' setting is no longer supported, use "
-                         "'device' for block devices and image files")
     path = conf.get('device', default_device)
     if not path:
         return None, None

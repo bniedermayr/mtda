@@ -89,9 +89,14 @@ def test_no_console_configured(make_server):
         s.console_send('x')
 
 
-def test_monitor_section_rejected(make_server):
-    with pytest.raises(RuntimeError, match=r'unknown section \[monitor\]'):
-        make_server('[monitor]\ndriver = serial\n')
+def test_monitor_section_deprecated(make_server, capsys):
+    s = make_server('[monitor]\nvariant = serial\n')
+    assert list(console_drivers(s)) == ['monitor']
+    err = capsys.readouterr().err
+    assert ('warning: [monitor] is deprecated, use [console.<name>] '
+            '(read as [console.monitor])') in err
+    assert ('warning: [monitor] variant is deprecated, use driver '
+            '(read as [console.monitor] driver)') in err
 
 
 @pytest.mark.parametrize('section', ['console.', 'console.a b',

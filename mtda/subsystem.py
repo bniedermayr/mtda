@@ -207,37 +207,85 @@ def instance_section(kind, name):
     return f'{kind}.{name}'
 
 
-def normalize_sections(parser, warn=None):
-    """Rename the deprecated [<kind>] sections of the subsystems having
-    instances to [<kind>.default] (keeping their position), calling
-    warn(msg) for each of them. Raises RuntimeError if both are
-    configured."""
-    renames = {}
-    for spec in SUBSYSTEMS:
-        if not spec.instances or not parser.has_section(spec.name):
+# Deprecated sections read as their new section: the [<kind>] sections of
+# the subsystems having instances and the former monitor console.
+RENAMED_SECTIONS = {
+    **{spec.name: instance_section(spec.name, DEFAULT_INSTANCE)
+       for spec in SUBSYSTEMS if spec.instances},
+    'monitor': instance_section('console', 'monitor'),
+}
+
+# Deprecated options of the subsystem sections read as their new option:
+# (old, new, subsystems using it, None for all of them).
+RENAMED_OPTIONS = (
+    ('variant', 'driver', None),
+    ('file', 'device', ('storage',)),
+)
+
+
+def _rename_options(section, options):
+    """Options of section (its new name) with the deprecated options
+    renamed (keeping their position) and the (old, new) renamed options.
+    Raises RuntimeError if both the old and new option are configured."""
+    name = section.split('.', 1)[0]
+    renamed = []
+    for old, new, subsystems in RENAMED_OPTIONS:
+        if old not in options:
             continue
-        section = instance_section(spec.name, DEFAULT_INSTANCE)
-        if parser.has_section(section):
-            raise RuntimeError(f'[{spec.name}] and [{section}] both '
-                               f'configure the default {spec.name}')
-        renames[spec.name] = section
-    if not renames:
-        return
-    # configparser cannot rename sections: re-add the sections in order
-    # with their own (raw) options, not those inherited from [DEFAULT]
+        if subsystems is not None and name not in subsystems:
+            continue
+        if new in options:
+            raise RuntimeError(f'[{section}]: {old} and {new} are both '
+                               f'configured, remove {old}')
+        options = {new if key == old else key: value
+                   for key, value in options.items()}
+        renamed.append((old, new))
+    return options, renamed
+
+
+def normalize_sections(parser, warn=None):
+    """Read the deprecated sections (see RENAMED_SECTIONS) and options of
+    the subsystem sections (see RENAMED_OPTIONS) as their new name,
+    keeping their position, calling warn(msg) for each of them. Raises
+    RuntimeError if both the old and new name are configured."""
+    renames = {}
+    for old, new in RENAMED_SECTIONS.items():
+        if not parser.has_section(old):
+            continue
+        if parser.has_section(new):
+            raise RuntimeError(f'[{old}] and [{new}] are both configured, '
+                               f'remove [{old}]')
+        renames[old] = new
+
+    messages = []
     sections = []
     for name in parser.sections():
+        section = renames.get(name, name)
+        if section != name:
+            kind = section.split('.', 1)[0]
+            messages.append(f'[{name}] is deprecated, use [{kind}.<name>] '
+                            f'(read as [{section}])')
+        # the own (raw) options, not those inherited from [DEFAULT]
         options = dict(parser._sections[name])
-        sections.append((renames.get(name, name), options))
+        if is_subsystem_section(section):
+            options, renamed = _rename_options(section, options)
+            messages.extend(f'[{name}] {old} is deprecated, use {new} '
+                            f'(read as [{section}] {new})'
+                            for old, new in renamed)
+        sections.append((section, options))
+    if not messages:
+        return
+    # configparser cannot rename sections or options: re-add the sections
+    # in order
+    for name in parser.sections():
         parser.remove_section(name)
     for name, options in sections:
         parser.add_section(name)
         for key, value in options.items():
             parser.set(name, key, value)
     if warn is not None:
-        for old, new in renames.items():
-            warn(f'[{old}] is deprecated, use [{old}.<name>] (read as '
-                 f'[{new}])')
+        for msg in messages:
+            warn(msg)
 
 
 def instance_sections(parser, kind):

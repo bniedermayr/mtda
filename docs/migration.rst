@@ -14,10 +14,11 @@ Configuration
 
 The configuration is checked when the agent starts: unknown sections,
 unknown options in ``[machine]``, subsystem sections without ``driver`` and
-sizes without a unit stop the agent from starting. The deprecated
-``[power]``, ``[console]`` and ``[storage]`` sections are read as
-``[power.default]``, ``[console.default]`` and ``[storage.default]`` with a
-warning; configuring both forms is an error.
+sizes without a unit stop the agent from starting. Sections and settings
+renamed without changing their meaning (``[power]``, ``[console]``,
+``[storage]``, ``[monitor]``, ``variant`` and the ``file`` setting of
+storages) are read under their new name with a warning; configuring both
+the old and the new name is an error.
 
 .. list-table::
    :header-rows: 1
@@ -26,7 +27,7 @@ warning; configuring both forms is an error.
    * - Old
      - New
    * - ``variant = X`` (every subsystem section)
-     - ``driver = X``
+     - ``driver = X`` (``variant`` is deprecated and read as ``driver``)
    * - ``[power]`` (one section)
      - ``[power.<name>]``, one section per outlet. ``[power]`` is
        deprecated and read as ``[power.default]``. New options:
@@ -35,7 +36,8 @@ warning; configuring both forms is an error.
    * - ``[power] variant=qemu`` / ``variant=docker``
      - ``[machine] type=qemu`` / ``type=docker`` (no power outlet needed)
    * - ``[monitor]``
-     - ``[console.monitor]`` (a named console)
+     - ``[console.monitor]`` (a named console). ``[monitor]`` is deprecated
+       and read as ``[console.monitor]``.
    * - ``[usb]``, ``[usb1]``, ... (USB port switches)
      - Removed, along with the ``gpio``, ``switch`` and
        ``qemu_mass_storage`` switch drivers. Use ``[power.<name>]`` with
@@ -48,6 +50,9 @@ warning; configuring both forms is an error.
        ``[console.default]`` and ``[storage.default]``.
    * - ``[video] variant=mjpg_streamer``
      - Removed, use ``driver=ustreamer``.
+   * - ``file = X`` (``[storage]``)
+     - ``device = X`` (block devices and image files). ``file`` is
+       deprecated and read as ``device``.
    * - ``size = 32`` (GiB implied)
      - A unit is required, e.g. ``size = 32GiB``. The default image size
        is now 1 GiB (was 8 GiB).
@@ -313,7 +318,8 @@ Web UI
 Checklist
 ---------
 
-#. Replace ``variant=`` with ``driver=``.
+#. Replace ``variant=`` with ``driver=`` and the ``file=`` of storages with
+   ``device=``.
 #. Rename ``[power]``, ``[console]`` and ``[storage]`` to
    ``[power.<name>]``, ``[console.default]`` and ``[storage.default]``.
 #. Move QEMU and Docker settings to ``[machine]`` (``machine`` to

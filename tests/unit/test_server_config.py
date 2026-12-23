@@ -108,8 +108,20 @@ def test_power_section_deprecated(make_server, capsys):
             '(read as [power.default])') in capsys.readouterr().err
 
 
-@pytest.mark.parametrize('name', ['usb', 'usb1', 'monitor', 'usbx', 'foo',
-                                  'usb.data'])
+def test_variant_deprecated(make_server, capsys):
+    s = make_server('[power.psu]\nvariant = shellcmd\n')
+    assert list(s.power_services) == ['psu']
+    assert ('warning: [power.psu] variant is deprecated, use driver '
+            '(read as [power.psu] driver)') in capsys.readouterr().err
+
+
+def test_variant_and_driver_rejected(make_server):
+    with pytest.raises(RuntimeError, match=re.escape(
+            '[power.psu]: variant and driver are both configured')):
+        make_server('[power.psu]\nvariant = shellcmd\ndriver = shellcmd\n')
+
+
+@pytest.mark.parametrize('name', ['usb', 'usb1', 'usbx', 'foo', 'usb.data'])
 def test_unknown_sections_rejected(make_server, name):
     with pytest.raises(RuntimeError, match=re.escape(
             f'unknown section [{name}]')):

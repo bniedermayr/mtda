@@ -24,6 +24,16 @@ files (Python's `configparser` module is used to parse them). The agent refuses
 to start on unknown sections, unknown ``[machine]`` settings and unknown
 drivers.
 
+Sections and settings renamed without changing their meaning are still read
+under their former name, with a warning (configuring both names is an
+error):
+
+ * ``[power]``, ``[console]`` and ``[storage]`` are read as
+   ``[power.default]``, ``[console.default]`` and ``[storage.default]``
+ * ``[monitor]`` is read as ``[console.monitor]``
+ * ``variant`` is read as ``driver`` (all driver sections)
+ * ``file`` is read as ``device`` (``[storage.<name>]`` sections)
+
 It is possible to override some settings using environment variables.
 
 General settings
